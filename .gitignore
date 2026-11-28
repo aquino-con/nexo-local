@@ -1,0 +1,26 @@
+# Dados locais (banco, notas, logs) — nunca versionar
+data/
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+*.log
+
+# Arquivos que o agente lê (conteúdo do usuário)
+inbox/*
+!inbox/README.md
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+
+# Backups gerados pela interface
+nexo-backup-*.json
+dados.json
+
+# Sistema
+.DS_Store
+Thumbs.db
+desktop.ini

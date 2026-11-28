@@ -1,0 +1,36 @@
+{
+  "app": {
+    "host": "127.0.0.1",
+    "port": 8765,
+    "data_dir": "data",
+    "inbox_dir": "inbox",
+    "open_browser": true
+  },
+  "llm": {
+    "backend": "auto",
+    "base_url": "http://127.0.0.1:11434",
+    "model": "qwen2.5:3b-instruct",
+    "temperature": 0.3,
+    "max_tokens": 900,
+    "timeout_s": 180,
+    "num_ctx": 4096,
+    "native_tools": true
+  },
+  "agent": {
+    "max_steps": 8,
+    "max_seconds": 240,
+    "history_messages": 8,
+    "context_chars": 4000,
+    "allow_write_tools": true
+  },
+  "rag": {
+    "top_k": 4,
+    "chunk_chars": 900,
+    "overlap": 120,
+    "min_score": 0.05
+  },
+  "security": {
+    "loopback_only": true,
+    "bind_local_only": true
+  }
+}

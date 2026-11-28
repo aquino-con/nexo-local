@@ -1,0 +1,37 @@
+name: testes
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  testes:
+    name: Python ${{ matrix.python-version }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.11", "3.12", "3.13"]
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Configurar Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Suíte de testes (inclui garantias de offline)
+        run: python -m unittest discover -s tests -t . -v
+
+      - name: Smoke test do servidor
+        run: |
+          python -m app --port 8799 --demo --no-browser &
+          sleep 3
+          python -c "import json, urllib.request; d = json.load(urllib.request.urlopen('http://127.0.0.1:8799/api/health')); assert d['ok'] and d['offline'] and d['demo'], d; print('health ok:', d['backend'], d['model'])"
