@@ -84,7 +84,6 @@ CREATE TABLE IF NOT EXISTS docs (
     chars        INTEGER NOT NULL DEFAULT 0,
     chunks       INTEGER NOT NULL DEFAULT 0
 );
-CREATE INDEX IF NOT EXISTS idx_docs_hash ON docs(content_hash);
 
 CREATE TABLE IF NOT EXISTS chunks (
     id     TEXT PRIMARY KEY,
@@ -132,6 +131,7 @@ class Store:
             cols = {r[1] for r in self._db.execute("PRAGMA table_info(docs)").fetchall()}
             if "content_hash" not in cols:
                 self._db.execute("ALTER TABLE docs ADD COLUMN content_hash TEXT")
+            self._db.execute("CREATE INDEX IF NOT EXISTS idx_docs_hash ON docs(content_hash)")
             try:
                 self._db.execute(
                     "CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5("

@@ -221,6 +221,29 @@ class ImprovementsTests(unittest.TestCase):
         self.assertTrue(report["ok"])
         self.assertEqual(report["passed"], report["total"])
 
+    def test_migracao_banco_legado_sem_content_hash(self) -> None:
+        import sqlite3
+        import tempfile
+        from pathlib import Path
+        from app.store import Store
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "legacy.sqlite3"
+            conn = sqlite3.connect(str(db_path))
+            conn.execute(
+                "CREATE TABLE docs (id TEXT PRIMARY KEY, title TEXT NOT NULL, source TEXT, "
+                "created_at TEXT NOT NULL, chars INTEGER NOT NULL DEFAULT 0, chunks INTEGER NOT NULL DEFAULT 0)"
+            )
+            conn.commit()
+            conn.close()
+
+            store = Store(db_path)
+            try:
+                cols = {r[1] for r in store._db.execute("PRAGMA table_info(docs)").fetchall()}
+                self.assertIn("content_hash", cols)
+            finally:
+                store.close()
+
 
 if __name__ == "__main__":
     unittest.main()
