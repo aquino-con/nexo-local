@@ -124,6 +124,8 @@ def sanitize_patch(patch: Any) -> dict[str, Any]:
             clean_ag["context_chars"] = _as_int(ag["context_chars"], "agent.context_chars", 0, 16000)
         if "allow_write_tools" in ag:
             clean_ag["allow_write_tools"] = bool(ag["allow_write_tools"])
+        if "require_ui_approval" in ag:
+            clean_ag["require_ui_approval"] = bool(ag["require_ui_approval"])
         if clean_ag:
             clean["agent"] = clean_ag
 
@@ -140,6 +142,18 @@ def sanitize_patch(patch: Any) -> dict[str, Any]:
             clean_rag["overlap"] = _as_int(rag["overlap"], "rag.overlap", 0, 1000)
         if "min_score" in rag:
             clean_rag["min_score"] = _as_float(rag["min_score"], "rag.min_score", 0.0, 100.0)
+        if "embeddings" in rag and isinstance(rag["embeddings"], dict):
+            emb = rag["embeddings"]
+            clean_emb: dict[str, Any] = {}
+            if "enabled" in emb:
+                clean_emb["enabled"] = bool(emb["enabled"])
+            if "model" in emb:
+                m = str(emb["model"]).strip()
+                if not m or len(m) > 120:
+                    raise ApiError(400, "rag.embeddings.model inválido.")
+                clean_emb["model"] = m
+            if clean_emb:
+                clean_rag["embeddings"] = clean_emb
         if clean_rag:
             clean["rag"] = clean_rag
 
@@ -193,23 +207,48 @@ def _dispatch(rt, method: str, path: str, query, body) -> tuple[int, dict[str, A
     if path == "/api/skills" and method == "GET":
         return 200, {"ok": True, "skills": agent_module.list_skills(rt.paths["skills"])}
 
+    if path.startswith("/api/skills/"):
+        import re as _re
+        skill_name = path[len("/api/skills/"):]
+        if not _re.fullmatch(r"[a-z0-9_\-]{1,40}", skill_name):
+            raise ApiError(400, "Nome de skill inválido (use apenas a-z, 0-9, _ ou -).")
+        skill_path = rt.paths["skills"] / f"{skill_name}.md"
+        if method == "GET":
+            if not skill_path.exists():
+                raise ApiError(404, "Skill não encontrada.")
+            return 200, {"ok": True, "name": skill_name, "content": skill_path.read_text(encoding="utf-8")}
+        if method == "PUT":
+            content = str(body.get("content", "")).strip()
+            if not content:
+                raise ApiError(400, "Conteúdo da skill vazio.")
+            if len(content) > 20000:
+                raise ApiError(400, "Skill muito grande (máx. 20000 caracteres).")
+            rt.paths["skills"].mkdir(parents=True, exist_ok=True)
+            skill_path.write_text(content + "\n", encoding="utf-8")
+            rt.store.log("skill.save", {"name": skill_name, "chars": len(content)})
+            return 200, {"ok": True, "name": skill_name, "skills": agent_module.list_skills(rt.paths["skills"])}
+
     if path == "/api/audit" and method == "GET":
         limit = int(query.get("limit", ["80"])[0] or 80)
         return 200, {"ok": True, "eventos": rt.store.list_audit(max(1, min(500, limit)))}
 
     if path == "/api/backup" and method == "GET":
+        data = rt.store.export_backup(rt.cfg)
         return 200, {
             "ok": True,
             "backup": {
                 "app": config_module.APP_NAME,
                 "version": config_module.VERSION,
-                "exported_at": datetime.now().astimezone().isoformat(timespec="seconds"),
-                "config": rt.cfg,
-                "conversations": rt.store.list_conversations(500),
-                "documents": rt.store.list_documents(),
-                "notes": rt.store.list_notes(500),
+                **data,
             },
         }
+
+    if path == "/api/restore" and method == "POST":
+        payload = body.get("backup", body)
+        counts = rt.store.import_backup(payload)
+        rt.retriever.invalidate()
+        rt.store.log("backup.restore", counts)
+        return 200, {"ok": True, "restaurado": counts}
 
     # ---------------------------------------------------------------- conversas
     if path == "/api/conversations":
@@ -258,6 +297,13 @@ def _dispatch(rt, method: str, path: str, query, body) -> tuple[int, dict[str, A
         rt.store.add_message(conv_id, "user", message)
         info = rt.model_info()
         run_id = rt.store.create_run(conv_id, message, info.get("model", "auto"), skill, bool(info.get("demo")))
+        ctrl = rt.register_run_control(run_id)
+
+        def approval_handler(tool_name: str, tool_args: dict[str, Any]) -> bool:
+            rt.emit_run_event(run_id, {"type": "approval_needed", "tool": tool_name, "args": tool_args})
+            approved = rt.request_approval(run_id, tool_name, tool_args)
+            rt.store.log("agent.approval", {"run_id": run_id, "tool": tool_name, "approved": approved})
+            return approved
 
         def worker() -> None:
             try:
@@ -265,6 +311,9 @@ def _dispatch(rt, method: str, path: str, query, body) -> tuple[int, dict[str, A
                 result = agent_module.run(
                     rt.store, rt.cfg, rt.toolbox, client, conv_id, message, skill,
                     rt.paths["skills"], run_id=run_id,
+                    cancel_event=ctrl["cancel"],
+                    approval_handler=approval_handler,
+                    on_event=lambda ev: rt.emit_run_event(run_id, ev),
                 )
                 rt.store.add_message(
                     conv_id,
@@ -281,9 +330,13 @@ def _dispatch(rt, method: str, path: str, query, body) -> tuple[int, dict[str, A
                 conv = rt.store.get_conversation(conv_id)
                 if conv and conv["title"].startswith("Nova conversa"):
                     rt.store.touch_conversation(conv_id, title=message.replace("\n", " ")[:60])
+                rt.emit_run_event(run_id, {"type": "done", "status": result["status"]})
             except Exception as exc:  # noqa: BLE001
                 rt.store.finish_run(run_id, "erro", f"Falha na execução: {exc}", str(exc))
                 rt.store.add_message(conv_id, "assistant", f"Falha na execução: {exc}", {"run_id": run_id, "status": "erro"})
+                rt.emit_run_event(run_id, {"type": "done", "status": "erro"})
+            finally:
+                rt.clear_run_control(run_id)
 
         thread = threading.Thread(target=worker, name=f"run-{run_id}", daemon=True)
         rt.track(thread)
@@ -296,13 +349,34 @@ def _dispatch(rt, method: str, path: str, query, body) -> tuple[int, dict[str, A
         return 200, {"ok": True, "execucoes": rt.store.list_runs(max(1, min(200, limit)))}
 
     if path.startswith("/api/runs/"):
-        run_id = path[len("/api/runs/"):]
-        if method == "GET":
+        rest = path[len("/api/runs/"):]
+        parts = rest.split("/")
+        run_id = parts[0]
+
+        if len(parts) == 2 and parts[1] == "approve" and method == "POST":
+            if not rt.resolve_approval(run_id, True):
+                raise ApiError(409, "Nenhuma ação pendente de aprovação para esta execução.")
+            return 200, {"ok": True, "approved": True}
+
+        if len(parts) == 2 and parts[1] == "reject" and method == "POST":
+            if not rt.resolve_approval(run_id, False):
+                raise ApiError(409, "Nenhuma ação pendente de aprovação para esta execução.")
+            return 200, {"ok": True, "approved": False}
+
+        if len(parts) == 2 and parts[1] == "cancel" and method == "POST":
+            if not rt.cancel_run(run_id):
+                raise ApiError(409, "Execução não está ativa.")
+            return 200, {"ok": True, "canceled": True}
+
+        if len(parts) == 1 and method == "GET":
             run = rt.store.get_run(run_id)
             if not run:
                 raise ApiError(404, "Execução não encontrada.")
+            pending = rt.get_pending_action(run_id)
+            if pending:
+                run["pending_action"] = pending
             return 200, {"ok": True, "execucao": run}
-        if method == "DELETE":
+        if len(parts) == 1 and method == "DELETE":
             rt.store.delete_run(run_id)
             return 200, {"ok": True}
 

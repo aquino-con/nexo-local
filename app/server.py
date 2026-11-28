@@ -80,7 +80,14 @@ class NexoHandler(BaseHTTPRequestHandler):
         query = urllib.parse.parse_qs(parsed.query)
 
         try:
+            if method == "GET" and path.startswith("/api/runs/") and path.endswith("/stream"):
+                run_id = path[len("/api/runs/"):-len("/stream")].strip("/")
+                self._serve_run_stream(run_id)
+                return
             if path.startswith("/api/"):
+                if method in ("POST", "PUT", "DELETE") and not self._origin_allowed():
+                    self._send_json(403, {"ok": False, "erro": "Origem da requisição não permitida."})
+                    return
                 body = self._read_json_body() if method in ("POST", "PUT", "DELETE") else {}
                 status, payload = api_module.dispatch(self.server.runtime, method, path, query, body)
                 self._send_json(status, payload, head_only=(method == "HEAD"))
@@ -97,6 +104,14 @@ class NexoHandler(BaseHTTPRequestHandler):
                 self._send_json(500, {"ok": False, "erro": "Erro interno do servidor."})
             except Exception:  # noqa: BLE001
                 pass
+
+    def _origin_allowed(self) -> bool:
+        origin = self.headers.get("Origin") or self.headers.get("Referer")
+        if not origin:
+            return True
+        parsed = urllib.parse.urlsplit(origin)
+        host = (parsed.hostname or "").lower()
+        return host in config_module.LOOPBACK_HOSTS
 
     def _read_json_body(self) -> dict[str, Any]:
         length_header = self.headers.get("Content-Length") or "0"
@@ -119,6 +134,52 @@ class NexoHandler(BaseHTTPRequestHandler):
         return data if isinstance(data, dict) else {}
 
     # ------------------------------------------------------------------ respostas
+    def _serve_run_stream(self, run_id: str) -> None:
+        import queue as _queue
+
+        rt = self.server.runtime
+        run = rt.store.get_run(run_id)
+        if not run:
+            self._send_json(404, {"ok": False, "erro": "Execução não encontrada."})
+            return
+
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Connection", "close")
+        for key, value in SECURITY_HEADERS.items():
+            if key != "Cache-Control":
+                self.send_header(key, value)
+        self.end_headers()
+
+        def write_event(payload: dict[str, Any]) -> None:
+            data = json.dumps(payload, ensure_ascii=False, default=str)
+            self.wfile.write(f"data: {data}\n\n".encode("utf-8"))
+            self.wfile.flush()
+
+        q = rt.subscribe_run(run_id)
+        if q is None:
+            write_event({"type": "done", "status": run.get("status", "ok")})
+            return
+
+        try:
+            while True:
+                try:
+                    ev = q.get(timeout=15.0)
+                except _queue.Empty:
+                    self.wfile.write(b": keepalive\n\n")
+                    self.wfile.flush()
+                    continue
+                if ev is None:
+                    break
+                write_event(ev)
+                if ev.get("type") == "done":
+                    break
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
+        finally:
+            rt.unsubscribe_run(run_id, q)
+
     def _send_json(self, status: int, payload: dict[str, Any], head_only: bool = False) -> None:
         raw = json.dumps(payload, ensure_ascii=False, default=str).encode("utf-8")
         self.send_response(status)

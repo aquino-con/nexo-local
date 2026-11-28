@@ -24,6 +24,10 @@ from . import config as config_module
 class LLMError(RuntimeError):
     """Erro de comunicação com o modelo local, com dica de correção."""
 
+    def __init__(self, message: str, status_code: int | None = None) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+
 
 @dataclass
 class LLMResponse:
@@ -56,7 +60,7 @@ def _http_json(url: str, payload: dict[str, Any] | None = None, timeout: float =
             detail = exc.read().decode("utf-8", errors="replace")[:600]
         except Exception:  # noqa: BLE001
             pass
-        raise LLMError(f"HTTP {exc.code} em {url}: {detail or exc.reason}") from exc
+        raise LLMError(f"HTTP {exc.code} em {url}: {detail or exc.reason}", status_code=exc.code) from exc
     except urllib.error.URLError as exc:
         raise LLMError(
             f"Não foi possível falar com {url}. O servidor local está rodando? ({exc.reason})"
@@ -131,23 +135,8 @@ class LocalLLM:
     # -------------------------------------------------------- requisição
     def chat(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None) -> LLMResponse:
         started = time.time()
-        payload: dict[str, Any] = {
-            "model": self.model,
-            "messages": messages,
-            "temperature": float(self.cfg["llm"]["temperature"]),
-            "max_tokens": int(self.cfg["llm"]["max_tokens"]),
-            "stream": False,
-        }
-        if tools and self.cfg["llm"].get("native_tools", True):
-            payload["tools"] = tools
-            payload["tool_choice"] = "auto"
-
-        url = f"{self.base_url}/v1/chat/completions"
-        try:
-            data = _http_json(url, payload, timeout=float(self.cfg["llm"]["timeout_s"]))
-        except LLMError:
-            # Ollama sem endpoint compatível: tenta a API nativa.
-            data = self._chat_ollama_native(messages, tools)
+        use_tools = bool(tools and self.cfg["llm"].get("native_tools", True))
+        data = self._request_chat(messages, tools if use_tools else None)
 
         message = (data.get("choices") or [{}])[0].get("message") or {}
         text = message.get("content") or ""
@@ -159,6 +148,54 @@ class LocalLLM:
             model=data.get("model", self.model),
             elapsed_ms=int((time.time() - started) * 1000),
             backend=self.backend_name,
+        )
+
+    def _request_chat(
+        self, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None
+    ) -> dict[str, Any]:
+        try:
+            return self._send_chat(messages, tools)
+        except LLMError as exc:
+            # Se o servidor/modelo recusou o payload de `tools` (HTTP 400/422), tenta sem native_tools.
+            if tools and exc.status_code in (400, 422):
+                return self._send_chat(messages, None)
+            raise
+
+    def _send_chat(
+        self, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None
+    ) -> dict[str, Any]:
+        if self.backend_name == "ollama":
+            try:
+                return self._chat_ollama_native(messages, tools)
+            except LLMError as exc:
+                if exc.status_code != 404:
+                    raise
+                return self._chat_openai_compat(messages, tools)
+
+        try:
+            return self._chat_openai_compat(messages, tools)
+        except LLMError as exc:
+            if exc.status_code == 404:
+                return self._chat_ollama_native(messages, tools)
+            raise
+
+    def _chat_openai_compat(
+        self, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "model": self.model,
+            "messages": messages,
+            "temperature": float(self.cfg["llm"]["temperature"]),
+            "max_tokens": int(self.cfg["llm"]["max_tokens"]),
+            "stream": False,
+        }
+        if tools:
+            payload["tools"] = tools
+            payload["tool_choice"] = "auto"
+        return _http_json(
+            f"{self.base_url}/v1/chat/completions",
+            payload,
+            timeout=float(self.cfg["llm"]["timeout_s"]),
         )
 
     def _chat_ollama_native(
@@ -186,6 +223,155 @@ class LocalLLM:
             "model": data.get("model", self.model),
             "choices": [{"message": {"content": message.get("content", ""), "tool_calls": message.get("tool_calls")}}],
         }
+
+    def chat_stream(
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None = None,
+        on_token: Any = None,
+    ) -> LLMResponse:
+        """Streaming de tokens (Ollama NDJSON ou OpenAI SSE) com fallback para chat()."""
+        if not on_token:
+            return self.chat(messages, tools)
+
+        started = time.time()
+        use_tools = bool(tools and self.cfg["llm"].get("native_tools", True))
+        active_tools = tools if use_tools else None
+
+        try:
+            if self.backend_name == "ollama":
+                text, tool_calls, model_name = self._stream_ollama_native(messages, active_tools, on_token)
+            else:
+                text, tool_calls, model_name = self._stream_openai_compat(messages, active_tools, on_token)
+            return LLMResponse(
+                text=text,
+                tool_calls=tool_calls,
+                model=model_name or self.model,
+                elapsed_ms=int((time.time() - started) * 1000),
+                backend=self.backend_name,
+            )
+        except LLMError as exc:
+            if active_tools and exc.status_code in (400, 422):
+                return self.chat(messages, None)
+            if exc.status_code == 404:
+                return self.chat(messages, tools)
+            raise
+
+    def _stream_ollama_native(
+        self, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None, on_token: Any
+    ) -> tuple[str, list[dict[str, Any]], str]:
+        url = f"{self.base_url}/api/chat"
+        config_module.assert_loopback(url)
+        payload: dict[str, Any] = {
+            "model": self.model,
+            "messages": messages,
+            "stream": True,
+            "options": {
+                "temperature": float(self.cfg["llm"]["temperature"]),
+                "num_predict": int(self.cfg["llm"]["max_tokens"]),
+                "num_ctx": int(self.cfg["llm"]["num_ctx"]),
+            },
+        }
+        if tools:
+            payload["tools"] = tools
+
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+            headers={"Content-Type": "application/json", "Accept": "application/x-ndjson"},
+            method="POST",
+        )
+        parts: list[str] = []
+        raw_calls: list[Any] = []
+        model_name = self.model
+        try:
+            with urllib.request.urlopen(req, timeout=float(self.cfg["llm"]["timeout_s"])) as resp:
+                for raw_line in resp:
+                    line = raw_line.decode("utf-8", errors="replace").strip()
+                    if not line:
+                        continue
+                    try:
+                        chunk = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    model_name = chunk.get("model", model_name)
+                    msg = chunk.get("message") or {}
+                    delta = msg.get("content") or ""
+                    if delta:
+                        parts.append(delta)
+                        on_token(delta)
+                    if msg.get("tool_calls"):
+                        raw_calls.extend(msg["tool_calls"])
+        except urllib.error.HTTPError as exc:
+            raise LLMError(f"HTTP {exc.code} em {url}", status_code=exc.code) from exc
+        except urllib.error.URLError as exc:
+            raise LLMError(f"Não foi possível falar com {url}. ({exc.reason})") from exc
+        except TimeoutError as exc:
+            raise LLMError(f"Tempo esgotado ao chamar {url}.") from exc
+        return "".join(parts), _normalize_tool_calls(raw_calls), model_name
+
+    def _stream_openai_compat(
+        self, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None, on_token: Any
+    ) -> tuple[str, list[dict[str, Any]], str]:
+        url = f"{self.base_url}/v1/chat/completions"
+        config_module.assert_loopback(url)
+        payload: dict[str, Any] = {
+            "model": self.model,
+            "messages": messages,
+            "temperature": float(self.cfg["llm"]["temperature"]),
+            "max_tokens": int(self.cfg["llm"]["max_tokens"]),
+            "stream": True,
+        }
+        if tools:
+            payload["tools"] = tools
+            payload["tool_choice"] = "auto"
+
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+            headers={"Content-Type": "application/json", "Accept": "text/event-stream"},
+            method="POST",
+        )
+        parts: list[str] = []
+        call_acc: dict[int, dict[str, Any]] = {}
+        model_name = self.model
+        try:
+            with urllib.request.urlopen(req, timeout=float(self.cfg["llm"]["timeout_s"])) as resp:
+                for raw_line in resp:
+                    line = raw_line.decode("utf-8", errors="replace").strip()
+                    if not line.startswith("data:"):
+                        continue
+                    data_str = line[5:].strip()
+                    if data_str == "[DONE]":
+                        break
+                    try:
+                        chunk = json.loads(data_str)
+                    except json.JSONDecodeError:
+                        continue
+                    model_name = chunk.get("model", model_name)
+                    delta = ((chunk.get("choices") or [{}])[0].get("delta")) or {}
+                    content = delta.get("content") or ""
+                    if content:
+                        parts.append(content)
+                        on_token(content)
+                    for tc in delta.get("tool_calls") or []:
+                        idx = int(tc.get("index", 0))
+                        entry = call_acc.setdefault(idx, {"id": tc.get("id") or f"call_{idx}", "function": {"name": "", "arguments": ""}})
+                        if tc.get("id"):
+                            entry["id"] = tc["id"]
+                        fn = tc.get("function") or {}
+                        if fn.get("name"):
+                            entry["function"]["name"] += fn["name"]
+                        if fn.get("arguments"):
+                            entry["function"]["arguments"] += fn["arguments"]
+        except urllib.error.HTTPError as exc:
+            raise LLMError(f"HTTP {exc.code} em {url}", status_code=exc.code) from exc
+        except urllib.error.URLError as exc:
+            raise LLMError(f"Não foi possível falar com {url}. ({exc.reason})") from exc
+        except TimeoutError as exc:
+            raise LLMError(f"Tempo esgotado ao chamar {url}.") from exc
+        raw_calls = [call_acc[k] for k in sorted(call_acc)]
+        return "".join(parts), _normalize_tool_calls(raw_calls), model_name
 
 
 def _normalize_tool_calls(raw: Any) -> list[dict[str, Any]]:
@@ -382,15 +568,21 @@ def resolve_llm(cfg: dict[str, Any], store) -> tuple[Any, dict[str, Any]]:
 
     if chosen:
         cfg["llm"]["base_url"] = chosen["base_url"]
-        if model not in chosen["models"] and chosen["models"]:
-            # modelo configurado não existe -> usa o primeiro disponível
-            cfg["llm"]["model"] = chosen["models"][0]
+        note = "Modelo local ativo."
+        chat_models = [
+            m for m in chosen["models"]
+            if not any(tag in m.lower() for tag in ("embed", "bge-", "e5-"))
+        ] or chosen["models"]
+        if model not in chosen["models"] and chat_models:
+            # modelo configurado não existe -> usa o primeiro modelo de chat disponível
+            cfg["llm"]["model"] = chat_models[0]
+            note = f"Modelo '{model}' não encontrado; usando '{chat_models[0]}'."
         return LocalLLM(cfg, chosen["name"]), {
             "backend": chosen["name"],
             "model": cfg["llm"]["model"],
             "demo": False,
             "models": chosen["models"],
-            "note": "Modelo local ativo.",
+            "note": note,
         }
 
     return DemoLLM(cfg, store), {

@@ -30,6 +30,90 @@ class Runtime:
         self._info: dict[str, Any] = {}
         self._lock = threading.Lock()
         self._threads: list[threading.Thread] = []
+        self._run_controls: dict[str, dict[str, Any]] = {}
+
+    # ------------------------------------------------------------------ controle de execução
+    def register_run_control(self, run_id: str) -> dict[str, Any]:
+        with self._lock:
+            self._run_controls[run_id] = {
+                "cancel": threading.Event(),
+                "approval_event": threading.Event(),
+                "approved": None,
+                "pending": None,
+                "subscribers": [],
+            }
+        return self._run_controls[run_id]
+
+    def clear_run_control(self, run_id: str) -> None:
+        with self._lock:
+            ctrl = self._run_controls.pop(run_id, None)
+            if ctrl:
+                for q in ctrl.get("subscribers", []):
+                    q.put(None)
+
+    def subscribe_run(self, run_id: str):
+        import queue
+        q: queue.Queue = queue.Queue()
+        with self._lock:
+            ctrl = self._run_controls.get(run_id)
+            if not ctrl:
+                return None
+            ctrl["subscribers"].append(q)
+        return q
+
+    def unsubscribe_run(self, run_id: str, q: Any) -> None:
+        with self._lock:
+            ctrl = self._run_controls.get(run_id)
+            if ctrl and q in ctrl.get("subscribers", []):
+                ctrl["subscribers"].remove(q)
+
+    def emit_run_event(self, run_id: str, event: dict[str, Any]) -> None:
+        with self._lock:
+            ctrl = self._run_controls.get(run_id)
+            subs = list(ctrl.get("subscribers", [])) if ctrl else []
+        for q in subs:
+            q.put(event)
+
+    def get_pending_action(self, run_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            ctrl = self._run_controls.get(run_id)
+            return dict(ctrl["pending"]) if ctrl and ctrl.get("pending") else None
+
+    def request_approval(self, run_id: str, tool_name: str, tool_args: dict[str, Any], timeout_s: float = 120.0) -> bool:
+        with self._lock:
+            ctrl = self._run_controls.get(run_id)
+            if not ctrl:
+                return False
+            ctrl["approved"] = None
+            ctrl["approval_event"].clear()
+            ctrl["pending"] = {"tool": tool_name, "args": tool_args}
+        self.store.set_run_status(run_id, "aguardando_aprovacao")
+        signaled = ctrl["approval_event"].wait(timeout=timeout_s)
+        with self._lock:
+            ctrl["pending"] = None
+            approved = bool(ctrl["approved"]) if signaled else False
+        if not ctrl["cancel"].is_set():
+            self.store.set_run_status(run_id, "running")
+        return approved
+
+    def resolve_approval(self, run_id: str, approved: bool) -> bool:
+        with self._lock:
+            ctrl = self._run_controls.get(run_id)
+            if not ctrl or not ctrl.get("pending"):
+                return False
+            ctrl["approved"] = bool(approved)
+            ctrl["approval_event"].set()
+            return True
+
+    def cancel_run(self, run_id: str) -> bool:
+        with self._lock:
+            ctrl = self._run_controls.get(run_id)
+            if not ctrl:
+                return False
+            ctrl["cancel"].set()
+            ctrl["approved"] = False
+            ctrl["approval_event"].set()
+            return True
 
     # ------------------------------------------------------------------ modelo
     def client(self) -> Any:

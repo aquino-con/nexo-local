@@ -17,11 +17,38 @@ import ast
 import json
 import operator
 import re
+import shutil
+import subprocess
 import time
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
+
+
+def read_pdf_text(path: Path) -> str:
+    """Extrai texto de PDF usando `pdftotext` local (sem dependências Python)."""
+    exe = shutil.which("pdftotext")
+    if not exe:
+        raise ValueError(
+            "Leitura de PDF requer o utilitário local `pdftotext` (poppler-utils) instalado no sistema."
+        )
+    try:
+        proc = subprocess.run(
+            [exe, "-layout", str(path), "-"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=20,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise ValueError("Tempo esgotado ao extrair texto do PDF.") from exc
+    if proc.returncode != 0:
+        detail = (proc.stderr or "").strip()[:200]
+        raise ValueError(f"Falha ao ler PDF com pdftotext: {detail or proc.returncode}")
+    return proc.stdout
 
 
 @dataclass
@@ -312,6 +339,74 @@ class Toolbox:
                 example={},
             )
         )
+        self.register(
+            Tool(
+                name="conhecimento_listar_docs",
+                description="Lista os títulos e metadados dos documentos indexados na base de conhecimento local.",
+                params={},
+                fn=self._tool_listar_docs,
+                category="conhecimento",
+                example={},
+            )
+        )
+        self.register(
+            Tool(
+                name="anotacao_buscar",
+                description="Busca anotações salvas por palavra-chave ou etiqueta (tag).",
+                params={
+                    "consulta": {"type": "string", "description": "Termo de busca"},
+                    "limite": {
+                        "type": "integer",
+                        "description": "Quantidade máxima (1-50)",
+                        "required": False,
+                        "default": 15,
+                    },
+                },
+                fn=self._tool_buscar_notas,
+                category="memoria",
+                example={"consulta": "reunião", "limite": 10},
+            )
+        )
+        self.register(
+            Tool(
+                name="anotacao_apagar",
+                description=(
+                    "Apaga uma anotação pelo ID. Ferramenta de ESCRITA: "
+                    "só use quando o usuário pedir explicitamente para remover a anotação."
+                ),
+                params={
+                    "id": {"type": "string", "description": "ID da anotação (ex.: note_...)"},
+                    "confirmado": {
+                        "type": "boolean",
+                        "description": "true somente após autorização do usuário",
+                        "required": False,
+                        "default": False,
+                    },
+                },
+                fn=self._tool_apagar_nota,
+                category="memoria",
+                write=True,
+                example={"id": "note_123456", "confirmado": True},
+            )
+        )
+        self.register(
+            Tool(
+                name="arquivo_buscar",
+                description="Busca um termo dentro dos arquivos de texto da pasta 'inbox' e retorna as linhas correspondentes.",
+                params={
+                    "termo": {"type": "string", "description": "Texto ou palavra-chave a procurar"},
+                    "subpasta": {
+                        "type": "string",
+                        "description": "Subpasta dentro de inbox (opcional)",
+                        "required": False,
+                        "default": "",
+                    },
+                },
+                fn=self._tool_buscar_arquivos,
+                category="arquivos",
+                example={"termo": "prazo"},
+            )
+        )
 
     def register(self, tool: Tool) -> None:
         self._tools[tool.name] = tool
@@ -363,6 +458,25 @@ class Toolbox:
                 "erro": f"Argumentos não reconhecidos: {', '.join(sorted(unknown))}. "
                         f"Permitidos: {', '.join(sorted(allowed)) or '(nenhum)'}",
             }
+
+        for key, spec in tool.params.items():
+            if spec.get("required", True) and key not in args:
+                return {
+                    "ok": False,
+                    "erro": f"Argumento obrigatório ausente: '{key}'.",
+                }
+            if key in args and args[key] is not None:
+                expected = spec.get("type", "string")
+                val = args[key]
+                if expected == "string" and not isinstance(val, str):
+                    return {"ok": False, "erro": f"Argumento '{key}' deve ser texto (string)."}
+                if expected == "boolean" and not isinstance(val, bool):
+                    return {"ok": False, "erro": f"Argumento '{key}' deve ser booleano (true/false)."}
+                if expected == "integer" and (isinstance(val, bool) or not isinstance(val, int)):
+                    try:
+                        int(val)
+                    except (TypeError, ValueError):
+                        return {"ok": False, "erro": f"Argumento '{key}' deve ser inteiro."}
 
         if tool.write and not self.cfg["agent"].get("allow_write_tools", True):
             return {"ok": False, "erro": "Ferramentas de escrita estão desativadas na configuração."}
@@ -463,6 +577,35 @@ class Toolbox:
     def _tool_stats(self, args: dict[str, Any]) -> dict[str, Any]:
         return self.store.knowledge_stats()
 
+    def _tool_listar_docs(self, args: dict[str, Any]) -> dict[str, Any]:
+        docs = self.store.list_documents()
+        return {"total": len(docs), "documentos": docs}
+
+    def _tool_buscar_notas(self, args: dict[str, Any]) -> dict[str, Any]:
+        query = str(args.get("consulta", "")).strip()
+        if not query:
+            raise ValueError("Informe o termo de busca em 'consulta'.")
+        try:
+            limit = max(1, min(50, int(args.get("limite", 15))))
+        except (TypeError, ValueError):
+            limit = 15
+        notes = self.store.search_notes(query, limit)
+        return {"total": len(notes), "anotacoes": notes}
+
+    def _tool_apagar_nota(self, args: dict[str, Any]) -> dict[str, Any]:
+        if not bool(args.get("confirmado", False)):
+            return {
+                "apagado": False,
+                "erro": "Confirmação ausente. Peça autorização ao usuário e chame novamente com confirmado=true.",
+            }
+        note_id = str(args.get("id", "")).strip()
+        if not note_id:
+            raise ValueError("Informe o 'id' da anotação.")
+        deleted = self.store.delete_note(note_id)
+        if not deleted:
+            return {"apagado": False, "erro": f"Anotação '{note_id}' não encontrada."}
+        return {"apagado": True, "id": note_id}
+
     # Caminho confinado: nada fora de inbox/.
     def _safe_inbox_path(self, relative: str) -> Path:
         base = self.paths["inbox"].resolve()
@@ -471,6 +614,8 @@ class Toolbox:
             raise ValueError("Caminho fora da pasta inbox é proibido.")
         return candidate
 
+    _ALLOWED_EXTS = {".md", ".txt", ".csv", ".json", ".log", ".html", ".htm", ".yaml", ".yml", ".pdf"}
+
     def _tool_listar_arquivos(self, args: dict[str, Any]) -> dict[str, Any]:
         folder = self._safe_inbox_path(str(args.get("subpasta", "")).strip())
         if not folder.exists():
@@ -478,10 +623,9 @@ class Toolbox:
         if not folder.is_dir():
             raise ValueError("O caminho informado não é uma pasta.")
 
-        allowed = {".md", ".txt", ".csv", ".json", ".log", ".html", ".htm", ".yaml", ".yml"}
         files = []
         for path in sorted(folder.rglob("*")):
-            if path.is_file() and path.suffix.lower() in allowed:
+            if path.is_file() and path.suffix.lower() in self._ALLOWED_EXTS:
                 files.append(
                     {
                         "caminho": str(path.relative_to(self.paths["inbox"].resolve())).replace("\\", "/"),
@@ -492,6 +636,34 @@ class Toolbox:
                 break
         return {"existe": True, "pasta": str(folder.name), "total": len(files), "arquivos": files}
 
+    def _tool_buscar_arquivos(self, args: dict[str, Any]) -> dict[str, Any]:
+        termo = str(args.get("termo", "")).strip()
+        if not termo:
+            raise ValueError("Informe o termo de busca em 'termo'.")
+        folder = self._safe_inbox_path(str(args.get("subpasta", "")).strip())
+        if not folder.exists() or not folder.is_dir():
+            return {"total": 0, "ocorrencias": []}
+
+        low_termo = termo.lower()
+        hits: list[dict[str, Any]] = []
+        inbox_root = self.paths["inbox"].resolve()
+        text_exts = self._ALLOWED_EXTS - {".pdf"}
+
+        for path in sorted(folder.rglob("*")):
+            if not path.is_file() or path.suffix.lower() not in text_exts:
+                continue
+            try:
+                content = path.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            rel = str(path.relative_to(inbox_root)).replace("\\", "/")
+            for lineno, line in enumerate(content.splitlines(), start=1):
+                if low_termo in line.lower():
+                    hits.append({"caminho": rel, "linha": lineno, "trecho": line.strip()[:240]})
+                    if len(hits) >= 40:
+                        return {"total": len(hits), "truncado": True, "ocorrencias": hits}
+        return {"total": len(hits), "truncado": False, "ocorrencias": hits}
+
     def _tool_ler_arquivo(self, args: dict[str, Any]) -> dict[str, Any]:
         relative = str(args.get("caminho", "")).strip()
         if not relative:
@@ -499,7 +671,7 @@ class Toolbox:
         path = self._safe_inbox_path(relative)
         if not path.exists() or not path.is_file():
             raise FileNotFoundError(2, "arquivo inexistente", str(path))
-        if path.suffix.lower() not in {".md", ".txt", ".csv", ".json", ".log", ".html", ".htm", ".yaml", ".yml"}:
+        if path.suffix.lower() not in self._ALLOWED_EXTS:
             raise ValueError(f"Extensão não suportada: {path.suffix}")
 
         try:
@@ -507,11 +679,14 @@ class Toolbox:
         except (TypeError, ValueError):
             limit = 6000
 
-        raw = path.read_text(encoding="utf-8", errors="replace")
-        if path.suffix.lower() in {".html", ".htm"}:
-            raw = re.sub(r"<script.*?</script>|<style.*?</style>", " ", raw, flags=re.S | re.I)
-            raw = re.sub(r"<[^>]+>", " ", raw)
-            raw = re.sub(r"[ \t]{2,}", " ", raw)
+        if path.suffix.lower() == ".pdf":
+            raw = read_pdf_text(path)
+        else:
+            raw = path.read_text(encoding="utf-8", errors="replace")
+            if path.suffix.lower() in {".html", ".htm"}:
+                raw = re.sub(r"<script.*?</script>|<style.*?</style>", " ", raw, flags=re.S | re.I)
+                raw = re.sub(r"<[^>]+>", " ", raw)
+                raw = re.sub(r"[ \t]{2,}", " ", raw)
         text = raw[:limit]
         return {
             "caminho": relative,

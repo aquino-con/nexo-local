@@ -49,12 +49,17 @@ DEFAULTS: dict[str, Any] = {
         "history_messages": 8,
         "context_chars": 4000,
         "allow_write_tools": True,
+        "require_ui_approval": True,
     },
     "rag": {
         "top_k": 4,
         "chunk_chars": 900,
         "overlap": 120,
         "min_score": 0.05,
+        "embeddings": {
+            "enabled": False,
+            "model": "nomic-embed-text",
+        },
     },
     "security": {
         "loopback_only": True,

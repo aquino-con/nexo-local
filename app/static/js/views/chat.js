@@ -45,9 +45,12 @@
           <div class="composer">
             <div class="composer-tools">
               <label class="hint" for="skill-select">Skill</label>
-              <select class="select" id="skill-select" style="max-width: 260px; padding: 5px 9px; font-size: .82rem;"></select>
+              <select class="select" id="skill-select" style="max-width: 220px; padding: 5px 9px; font-size: .82rem;"></select>
+              <button class="btn btn-sm btn-ghost" id="btn-edit-skill" title="Editar ou criar skill">Editar skill</button>
+              <button class="btn btn-sm btn-ghost" id="btn-export-md" title="Exportar conversa em Markdown">Exportar .md</button>
               <div class="spacer"></div>
               <span class="hint" id="chat-status"></span>
+              <button class="btn btn-sm btn-danger" id="btn-stop" hidden>Parar</button>
             </div>
             <div class="composer-box">
               <textarea id="msg-input" rows="1"
@@ -60,6 +63,9 @@
 
     $("btn-new").addEventListener("click", createConversation);
     $("btn-send").addEventListener("click", sendMessage);
+    $("btn-stop").addEventListener("click", cancelRun);
+    $("btn-edit-skill").addEventListener("click", openSkillEditor);
+    $("btn-export-md").addEventListener("click", exportConversationMarkdown);
     $("msg-input").addEventListener("keydown", (event) => {
       if (event.key === "Enter" && !event.shiftKey) {
         event.preventDefault();
@@ -334,7 +340,7 @@
       state.running = true;
 
       renderLiveSteps([], "running");
-      pollRun();
+      streamRun();
       refreshConversationList();
     } catch (err) {
       setBusy(false);
@@ -343,19 +349,178 @@
     }
   }
 
-  function renderLiveSteps(steps, status) {
+  function streamRun() {
+    if (!state.runId || typeof EventSource === "undefined") {
+      pollRun();
+      return;
+    }
+    const steps = [];
+    let streamText = "";
+    let streamBubble = null;
+    const es = new EventSource(`/api/runs/${encodeURIComponent(state.runId)}/stream`);
+
+    const ensureStreamBubble = () => {
+      if (!streamBubble) {
+        streamBubble = appendToChat(`<div class="msg assistant" id="live-stream"><div class="bubble"></div></div>`);
+      }
+      return streamBubble.querySelector(".bubble");
+    };
+
+    es.onmessage = (event) => {
+      let ev;
+      try { ev = JSON.parse(event.data); } catch (e) { return; }
+      if (ev.type === "step" && ev.step) {
+        steps.push(ev.step);
+        renderLiveSteps(steps, "running");
+      } else if (ev.type === "token" && ev.delta) {
+        streamText += ev.delta;
+        const b = ensureStreamBubble();
+        if (b) b.innerHTML = UI.md(streamText);
+        const scroll = $("chat-scroll");
+        if (scroll) scroll.scrollTop = scroll.scrollHeight;
+      } else if (ev.type === "approval_needed") {
+        renderLiveSteps(steps, "aguardando_aprovacao", { tool: ev.tool, args: ev.args });
+      } else if (ev.type === "done") {
+        es.close();
+        const sb = document.getElementById("live-stream");
+        if (sb) sb.remove();
+        pollRun();
+      }
+    };
+
+    es.onerror = () => {
+      es.close();
+      const sb = document.getElementById("live-stream");
+      if (sb) sb.remove();
+      pollRun();
+    };
+  }
+
+  async function openSkillEditor() {
+    const current = state.skill || "geral";
+    let initial = "";
+    try {
+      const data = await API.get(`/api/skills/${encodeURIComponent(current)}`);
+      initial = data.content || "";
+    } catch (err) {
+      initial = `# ${current}\n> Descrição curta da skill.\n\nInstruções para o agente...\n`;
+    }
+    const overlay = UI.modal(`
+      <h2>Editar ou criar skill</h2>
+      <div class="field">
+        <label>Nome do arquivo (a-z, 0-9, _ ou -)</label>
+        <input class="input" id="skill-name-input" value="${UI.esc(current)}">
+      </div>
+      <div class="field">
+        <label>Conteúdo Markdown</label>
+        <textarea class="textarea code" id="skill-content-input" style="min-height:240px">${UI.esc(initial)}</textarea>
+      </div>
+      <div class="modal-actions">
+        <button class="btn" data-close>Cancelar</button>
+        <button class="btn btn-primary" id="skill-save-btn">Salvar skill</button>
+      </div>`);
+    overlay.querySelector("[data-close]").addEventListener("click", () => overlay.remove());
+    overlay.querySelector("#skill-save-btn").addEventListener("click", async () => {
+      const name = overlay.querySelector("#skill-name-input").value.trim().toLowerCase();
+      const content = overlay.querySelector("#skill-content-input").value;
+      try {
+        await API.put(`/api/skills/${encodeURIComponent(name)}`, { content });
+        state.skill = name;
+        localStorage.setItem("nexo.skill", name);
+        await loadSkills();
+        overlay.remove();
+        UI.toast(`Skill '${name}' salva.`, "ok");
+      } catch (err) {
+        UI.toast("Falha ao salvar skill: " + err.message, "err");
+      }
+    });
+  }
+
+  function renderLiveSteps(steps, status, pendingAction) {
     let holder = document.getElementById("live-steps");
     if (!holder) {
       holder = appendToChat(`<div id="live-steps" style="width:100%"></div>`);
     }
-    const running = status === "running";
-    const header = running
-      ? `<span class="spinner"></span> raciocinando…`
-      : `Passo a passo · ${(steps || []).length} etapa(s)`;
+    const running = status === "running" || status === "aguardando_aprovacao";
+    const header = status === "aguardando_aprovacao"
+      ? `<span class="badge">aguardando sua aprovação</span>`
+      : running
+        ? `<span class="spinner"></span> raciocinando…`
+        : `Passo a passo · ${(steps || []).length} etapa(s)`;
+
+    let approvalHtml = "";
+    if (status === "aguardando_aprovacao" && pendingAction) {
+      approvalHtml = `
+        <div class="card" style="margin:10px 12px; border-color: var(--warn);">
+          <div class="card-head" style="margin-bottom:8px">
+            <strong>Aprovação necessária: <span class="mono">${UI.esc(pendingAction.tool)}</span></strong>
+          </div>
+          <pre class="pre" style="max-height:140px; margin-bottom:10px">${UI.esc(JSON.stringify(pendingAction.args || {}, null, 2))}</pre>
+          <div class="row end">
+            <button class="btn btn-sm btn-danger" id="btn-hitl-reject">Recusar</button>
+            <button class="btn btn-sm btn-primary" id="btn-hitl-approve">Aprovar execução</button>
+          </div>
+        </div>`;
+    }
+
     holder.innerHTML = `<details class="steps" ${running ? "open" : ""}>
       <summary class="steps-head">${header}</summary>
       ${UI.stepsBody(steps)}
+      ${approvalHtml}
     </details>`;
+
+    if (status === "aguardando_aprovacao" && pendingAction) {
+      const btnApprove = document.getElementById("btn-hitl-approve");
+      const btnReject = document.getElementById("btn-hitl-reject");
+      if (btnApprove) btnApprove.addEventListener("click", () => resolveApproval(true));
+      if (btnReject) btnReject.addEventListener("click", () => resolveApproval(false));
+    }
+  }
+
+  async function resolveApproval(approved) {
+    if (!state.runId) return;
+    try {
+      await API.post(`/api/runs/${encodeURIComponent(state.runId)}/${approved ? "approve" : "reject"}`, {});
+      UI.toast(approved ? "Ação aprovada." : "Ação recusada.", approved ? "ok" : "warn");
+    } catch (err) {
+      UI.toast("Falha ao responder aprovação: " + err.message, "err");
+    }
+  }
+
+  async function cancelRun() {
+    if (!state.runId || !state.running) return;
+    try {
+      await API.post(`/api/runs/${encodeURIComponent(state.runId)}/cancel`, {});
+      UI.toast("Cancelamento solicitado.", "warn");
+    } catch (err) {
+      UI.toast("Não foi possível cancelar: " + err.message, "err");
+    }
+  }
+
+  async function exportConversationMarkdown() {
+    if (!state.convId) {
+      UI.toast("Selecione ou inicie uma conversa primeiro.", "warn");
+      return;
+    }
+    try {
+      const data = await API.get(`/api/conversations/${encodeURIComponent(state.convId)}/messages`);
+      const conv = data.conversa || { title: "Conversa" };
+      const msgs = data.mensagens || [];
+      const lines = [`# ${conv.title}\n`, `_Exportado em ${new Date().toLocaleString()}_\n`];
+      for (const m of msgs) {
+        const who = m.role === "user" ? "Usuário" : "Nexo Local";
+        lines.push(`\n## ${who} (${m.created_at || ""})\n\n${m.content}\n`);
+      }
+      const blob = new Blob([lines.join("\n")], { type: "text/markdown;charset=utf-8" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `${(conv.title || "conversa").toLowerCase().replace(/[^a-z0-9_-]+/g, "_")}.md`;
+      a.click();
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      UI.toast("Falha ao exportar: " + err.message, "err");
+    }
   }
 
   async function pollRun() {
@@ -370,10 +535,10 @@
       return;
     }
 
-    renderLiveSteps(run.steps || [], run.status);
+    renderLiveSteps(run.steps || [], run.status, run.pending_action);
 
-    if (run.status === "running") {
-      state.pollTimer = setTimeout(pollRun, 700);
+    if (run.status === "running" || run.status === "aguardando_aprovacao") {
+      state.pollTimer = setTimeout(pollRun, 650);
       return;
     }
 
@@ -384,14 +549,14 @@
       role: "assistant",
       content: run.answer || "(sem resposta)",
       created_at: run.finished_at || new Date().toISOString(),
-      meta: { demo: !!run.demo, elapsed_ms: run.elapsed_ms },
+      meta: { demo: !!run.demo, elapsed_ms: run.elapsed_ms, run_id: run.id },
     }));
     refreshConversationList();
     const scroll = $("chat-scroll");
     if (scroll) scroll.scrollTop = scroll.scrollHeight;
 
     if (run.status !== "ok") {
-      UI.toast(`Execução terminou com status: ${run.status}`, run.status === "limite" ? "warn" : "err");
+      UI.toast(`Execução terminou com status: ${run.status}`, run.status === "limite" || run.status === "cancelado" ? "warn" : "err");
     }
   }
 
@@ -402,11 +567,13 @@
   function setBusy(busy) {
     state.running = busy;
     const button = $("btn-send");
+    const stopBtn = $("btn-stop");
     const input = $("msg-input");
     if (button) {
       button.disabled = busy;
       button.textContent = busy ? "…" : "Enviar";
     }
+    if (stopBtn) stopBtn.hidden = !busy;
     if (input) input.placeholder = busy
       ? "O agente está trabalhando…"
       : "Pergunte algo…  (Enter envia · Shift+Enter quebra linha)";

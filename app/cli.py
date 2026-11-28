@@ -44,13 +44,17 @@ def cmd_selftest(rt: Runtime) -> int:
 
 
 def _iter_files(target: Path) -> list[Path]:
-    allowed = {".md", ".txt", ".csv", ".json", ".log", ".html", ".htm", ".yaml", ".yml"}
+    allowed = {".md", ".txt", ".csv", ".json", ".log", ".html", ".htm", ".yaml", ".yml", ".pdf"}
     if target.is_file():
         return [target] if target.suffix.lower() in allowed else []
     return [p for p in sorted(target.rglob("*")) if p.is_file() and p.suffix.lower() in allowed]
 
 
 def _read_text(path: Path) -> str:
+    if path.suffix.lower() == ".pdf":
+        from .tools import read_pdf_text
+
+        return read_pdf_text(path)
     raw = path.read_text(encoding="utf-8", errors="replace")
     if path.suffix.lower() in {".html", ".htm"}:
         import re
@@ -94,14 +98,25 @@ def cmd_backup(rt: Runtime, output: str) -> int:
     payload = {
         "app": config_module.APP_NAME,
         "version": config_module.VERSION,
-        "config": rt.cfg,
-        "conversas": rt.store.list_conversations(1000),
-        "documentos": rt.store.list_documents(),
-        "anotacoes": rt.store.list_notes(1000),
+        **rt.store.export_backup(rt.cfg),
     }
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-    print(f"{OK} Backup gravado em {out}")
+    print(f"{OK} Backup completo gravado em {out}")
+    return 0
+
+
+def cmd_restore(rt: Runtime, input_file: str) -> int:
+    src = Path(input_file)
+    if not src.is_absolute():
+        src = Path.cwd() / src
+    if not src.exists():
+        print(f"ERRO: arquivo de backup inexistente: {src}", file=sys.stderr)
+        return 1
+    data = json.loads(src.read_text(encoding="utf-8"))
+    counts = rt.store.import_backup(data)
+    rt.retriever.invalidate()
+    print(f"{OK} Backup restaurado: {counts}")
     return 0
 
 
@@ -129,6 +144,13 @@ def main(argv: list[str] | None = None) -> int:
 
     backup = sub.add_parser("backup", help="Exporta dados locais em JSON")
     backup.add_argument("saida", help="Arquivo de saída")
+
+    restore = sub.add_parser("restore", help="Restaura dados locais de um backup JSON")
+    restore.add_argument("entrada", help="Arquivo de backup JSON")
+
+    eval_cmd = sub.add_parser("eval", help="Roda suíte de avaliação automatizada do agente")
+    eval_cmd.add_argument("--demo", action="store_true", help="Força modo demonstração")
+    eval_cmd.add_argument("--json", action="store_true", help="Imprime saída em JSON")
 
     serve = sub.add_parser("serve", help="Inicia a interface web local")
     serve.add_argument("--port", type=int, default=None)
@@ -166,6 +188,28 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_backup(rt, args.saida)
         finally:
             rt.store.close()
+
+    if args.comando == "restore":
+        rt = Runtime()
+        try:
+            return cmd_restore(rt, args.entrada)
+        finally:
+            rt.store.close()
+
+    if args.comando == "eval":
+        from .eval import run_eval
+
+        report = run_eval(use_demo=bool(args.demo))
+        if args.json:
+            print(json.dumps(report, ensure_ascii=False, indent=2))
+        else:
+            print(f"\nNexo Local — Avaliação ({report['model']})\n" + "=" * 52)
+            for item in report["cases"]:
+                mark = OK if item["ok"] else FAIL
+                print(f"{mark} {item['id']} ({item['elapsed_ms']}ms) tools={item['tools_used']}")
+            print("=" * 52)
+            print(f"{report['passed']}/{report['total']} casos aprovados · média {report['avg_ms']}ms")
+        return 0 if report["ok"] else 1
 
     parser.print_help()
     return 2
